@@ -99,12 +99,10 @@ class EIRCSensor(CoordinatorEntity, SensorEntity):
 
     @property
     def available(self) -> bool:
-        """Do not expose a cached balance as a successful update."""
-        return (
-            super().available
-            and self._tenancy_id in (self.coordinator.data or {})
-            and self._tenancy_id not in self.coordinator.failed_balances
-        )
+        """Keep the last known balance through short EIRC outages."""
+        return self._tenancy_id in (
+            self.coordinator.data or {}
+        ) and self.coordinator.is_fresh(self._tenancy_id, "balance")
 
     @property
     def native_value(self):
@@ -193,8 +191,10 @@ class EIRCMeterSensor(CoordinatorEntity, SensorEntity):
 
     @property
     def available(self) -> bool:
-        """Keep entity IDs, but mark stale or removed readings unavailable."""
-        if not super().available or self._tenancy_id in self.coordinator.failed_meters:
+        """Keep the last known reading through short EIRC outages."""
+        if self.coordinator.data is None or not self.coordinator.is_fresh(
+            self._tenancy_id, "meters"
+        ):
             return False
         _, _, indication = self._get_current_data()
         return indication is not None

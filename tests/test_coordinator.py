@@ -52,7 +52,7 @@ class CoordinatorTests(unittest.IsolatedAsyncioTestCase):
         self.assertIsNone(result["test-tenancy-a"]["balance"])
         self.assertEqual(self.coordinator.failed_balances, {"test-tenancy-a"})
 
-    async def test_cached_readings_are_unavailable_and_recover_without_new_ids(self):
+    async def test_cached_readings_stay_visible_and_recover_without_new_ids(self):
         self.coordinator.data = await self.coordinator._async_update_data()
         data = self.coordinator.data["test-tenancy-a"]
         meter = data["meters"][0]
@@ -63,7 +63,7 @@ class CoordinatorTests(unittest.IsolatedAsyncioTestCase):
         original_attributes = deepcopy(entity.extra_state_attributes)
         self.client.get_meters_info.side_effect = api.EircApiResponseError(400, "275")
         self.coordinator.data = await self.coordinator._async_update_data()
-        self.assertFalse(entity.available)
+        self.assertTrue(entity.available)
         self.assertEqual(entity.unique_id, original_id)
         self.assertEqual(entity.extra_state_attributes, original_attributes)
         self.client.get_meters_info.side_effect = None

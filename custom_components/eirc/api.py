@@ -17,11 +17,11 @@ from .const import CONF_SESSION_COOKIE, CONF_TOKEN_AUTH, CONF_TOKEN_VERIFY
 
 _LOGGER = logging.getLogger(__name__)
 
-MAX_RETRIES = 5
-INITIAL_BACKOFF = 4
+MAX_RETRIES = 4
+INITIAL_BACKOFF = 2
 BACKOFF_MULTIPLIER = 2
 REQUEST_TIMEOUT = 30
-API_REQUEST_TIMEOUT = 45
+API_REQUEST_TIMEOUT = 60
 
 
 class EircApiClientError(HomeAssistantError):
@@ -38,6 +38,13 @@ class EircApiResponseError(EircApiClientError):
         if code:
             message += f" (EIRC code {code})"
         super().__init__(message)
+
+    @property
+    def transient(self) -> bool:
+        """EIRC reports a timeout of its own backend as HTTP 400 with code 408."""
+        return self.status in (429, 500, 502, 503, 504) or (
+            self.status == 400 and self.code == "408"
+        )
 
 
 class EircAuthenticationError(EircApiClientError):
@@ -239,14 +246,18 @@ class EIRCApiClient:
         retries = 0
         backoff_time = INITIAL_BACKOFF
         reauthenticated = False
+        renew_session = False
         # A failed write may already have been accepted by the server.
         can_retry = method.lower() in ("get", "head")
 
-        if not self._session_cookie:
-            await self._fetch_session_cookie()
-
         while retries < MAX_RETRIES:
             try:
+                # Inside the loop, so a failed sign-in is retried like any read.
+                if renew_session:
+                    await self.authenticate()
+                    renew_session = False
+                elif not self._session_cookie:
+                    await self._fetch_session_cookie()
                 headers = self._craft_headers()
                 return await self._execute_request(method, url, headers, **kwargs)
 
@@ -257,20 +268,21 @@ class EIRCApiClient:
                             "API rejected the renewed session"
                         ) from err
                     reauthenticated = True
-                    _LOGGER.warning("Received %d. Re-authenticating once.", err.status)
+                    # Sessions expire about every half hour: routine, not a warning.
+                    _LOGGER.debug("Received %d. Re-authenticating once.", err.status)
                     self._token_auth = None
                     if err.status == 403:
                         self._token_verify = None
                         self._session_cookie = None
-                    await self.authenticate()
+                    renew_session = True
                     continue
-                if can_retry and err.status in (429, 500, 502, 503, 504):
+                if can_retry and err.transient:
                     retries += 1
                     if retries >= MAX_RETRIES:
                         raise MaxRetriesExceededError(
                             f"API read retries exhausted (status {err.status})"
                         ) from err
-                    _LOGGER.warning(
+                    _LOGGER.debug(
                         "API error %d. Retrying in %d seconds (attempt %d/%d).",
                         err.status,
                         backoff_time,
@@ -282,13 +294,13 @@ class EIRCApiClient:
                 else:
                     raise
 
-            except (TimeoutError, aiohttp.ClientConnectionError) as err:
+            except (TimeoutError, aiohttp.ClientError) as err:
                 retries += 1
                 if not can_retry or retries >= MAX_RETRIES:
                     raise EircApiClientError(
                         "API connection failed or timed out"
                     ) from err
-                _LOGGER.warning(
+                _LOGGER.debug(
                     "API connection failed. Retrying in %d seconds (attempt %d/%d).",
                     backoff_time,
                     retries,
@@ -352,8 +364,11 @@ class EIRCApiClient:
                 _LOGGER.debug("Session cookie fetched successfully")
 
         except ClientResponseError as err:
-            _LOGGER.error("HTTP error fetching session cookie: %s", err)
-            raise MissingSessionCookieError("Could not fetch session cookie") from err
+            raise EircApiResponseError(err.status) from err
+        except (TimeoutError, aiohttp.ClientError):
+            raise
+        except MissingSessionCookieError:
+            raise
         except Exception as err:
             _LOGGER.exception("Unexpected error fetching session cookie")
             raise MissingSessionCookieError("Could not fetch session cookie") from err

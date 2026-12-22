@@ -35,8 +35,15 @@ from .const import (
 
 _LOGGER = logging.getLogger(__name__)
 
-SCAN_INTERVAL = timedelta(minutes=15)
-UPDATE_TIMEOUT = 60
+# Readings and bills change about once a month.
+SCAN_INTERVAL = timedelta(hours=6)
+RETRY_INTERVAL = timedelta(minutes=30)
+# Three requests per account, each within API_REQUEST_TIMEOUT.
+UPDATE_TIMEOUT = 200
+# Home Assistant waits for the first refresh while starting.
+FIRST_UPDATE_TIMEOUT = 60
+# How long the last known values are shown while EIRC cannot be reached.
+MAX_DATA_AGE = timedelta(days=3)
 MANUAL_REFRESH_COOLDOWN = 60
 
 
@@ -82,12 +89,25 @@ class EircDataUpdateCoordinator(DataUpdateCoordinator):
 
     async def _async_update_data(self) -> dict:
         """Bound a complete refresh so outages cannot hold setup indefinitely."""
+        limit = UPDATE_TIMEOUT
+        if self.data is None:
+            limit = min(UPDATE_TIMEOUT, FIRST_UPDATE_TIMEOUT)
+        # Any failure below leaves the short interval in place.
+        self.update_interval = RETRY_INTERVAL
         try:
-            async with asyncio.timeout(UPDATE_TIMEOUT):
-                return await self._async_fetch_data()
+            async with asyncio.timeout(limit):
+                data = await self._async_fetch_data()
+            if not (self.failed_meters or self.failed_balances):
+                self.update_interval = SCAN_INTERVAL
+            return data
         except TimeoutError as err:
             self._set_update_error("connection_error")
             raise UpdateFailed("EIRC update time budget exceeded") from err
+
+    def is_fresh(self, tenancy_id: str, kind: str) -> bool:
+        """Tell whether the last successful read is recent enough to show."""
+        read_at = self.last_success.get(tenancy_id, {}).get(kind)
+        return read_at is not None and datetime.now(UTC) - read_at <= MAX_DATA_AGE
 
     def _set_update_error(self, error: str) -> None:
         """Publish changed diagnostics even during consecutive failed refreshes."""
@@ -188,7 +208,7 @@ class EircDataUpdateCoordinator(DataUpdateCoordinator):
                     failed_meters.add(tenancy_id)
                     errors["meters"] = self._error_details(err)
                     account["meters"] = previous.get("meters", [])
-                    _LOGGER.warning("Could not update meters: %s", err)
+                    _LOGGER.debug("Could not update meters: %s", err)
 
                 try:
                     balance_data = await self.client.get_account_balance(account_id)
@@ -203,12 +223,17 @@ class EircDataUpdateCoordinator(DataUpdateCoordinator):
                     errors["balance"] = self._error_details(err)
                     account["balance"] = previous.get("balance")
                     account["bill_id"] = previous.get("bill_id")
-                    _LOGGER.warning("Could not update current bill: %s", err)
+                    _LOGGER.debug("Could not update current bill: %s", err)
 
                 processed_data[tenancy_id] = account
 
             await self._async_save_tokens()
 
+            # Report a partial failure once, when the set of failures changes.
+            failures_changed = (failed_meters, failed_balances) != (
+                self.failed_meters,
+                self.failed_balances,
+            )
             self.account_errors = account_errors
             self.last_success = last_success
             self.failed_meters = failed_meters
@@ -218,7 +243,8 @@ class EircDataUpdateCoordinator(DataUpdateCoordinator):
 
             self.update_error = None
             if failed_meters or failed_balances:
-                _LOGGER.warning(
+                _LOGGER.log(
+                    logging.WARNING if failures_changed else logging.DEBUG,
                     "Updated %d accounts; meters unavailable for %d, bills for %d",
                     len(processed_data),
                     len(failed_meters),
@@ -249,7 +275,6 @@ class EircDataUpdateCoordinator(DataUpdateCoordinator):
 
         except EircApiClientError as err:
             self._set_update_error("connection_error")
-            _LOGGER.error("Error communicating with API: %s", err)
             raise UpdateFailed(f"Error communicating with API: {err}") from err
 
         except Exception as err:

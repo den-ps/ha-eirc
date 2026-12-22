@@ -1,6 +1,7 @@
 """Freeze existing identifiers/attributes and cover recovery after startup."""
 
 import unittest
+from datetime import UTC, datetime, timedelta
 from unittest.mock import MagicMock
 
 from helpers import account, make_coordinator, meters, sensor
@@ -103,14 +104,18 @@ class SensorTests(unittest.IsolatedAsyncioTestCase):
         self.assertFalse(entity.available)
         self.assertIsNone(entity.native_value)
 
-    async def test_balance_is_unavailable_when_bill_failed(self):
+    async def test_balance_expires_when_bill_keeps_failing(self):
         entity = sensor.EIRCSensor(self.coordinator, self.data)
-        self.assertTrue(entity.available)
+        self.coordinator.last_success = {
+            "test-tenancy-a": {"balance": datetime.now(UTC)}
+        }
         self.coordinator.failed_balances.add("test-tenancy-a")
+        self.assertTrue(entity.available)
+        self.coordinator.last_success["test-tenancy-a"]["balance"] -= timedelta(days=4)
         self.assertFalse(entity.available)
         self.assertEqual(entity.unique_id, "eirc_test-tenancy-a")
 
-    async def test_global_update_failure_marks_all_sensors_unavailable(self):
+    async def test_never_read_sensors_are_unavailable(self):
         self.coordinator.last_update_success = False
         self.assertFalse(self.meter_entity().available)
         self.assertFalse(sensor.EIRCSensor(self.coordinator, self.data).available)
